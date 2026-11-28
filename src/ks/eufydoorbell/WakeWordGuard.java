@@ -16,13 +16,19 @@ final class WakeWordGuard {
         void command(String name, Map<String, Object> arguments, Result result);
         /** Remembers whether this plugin muted the wake word, in a setting that survives restarts. */
         void remember(boolean mutedByUs);
+        /** Runs the task once after the delay, off the caller's thread; it may be dropped if the plugin is stopping. */
+        void later(Runnable task, long delayMillis);
     }
 
     interface Result {
         void done(boolean ok, Object data);
     }
 
+    private static final int MAX_UNMUTE_RETRIES = 5;
+    private static final long UNMUTE_RETRY_MILLIS = 1000;
+
     private final Host host;
+    private int unmuteTries;
     private boolean wanted;  // the call wants the wake word quiet
     private boolean mutedByUs;
     private boolean busy;  // a read or a mute command is on its way
@@ -35,12 +41,14 @@ final class WakeWordGuard {
     synchronized void restore(boolean rememberedMutedByUs) {
         if (!rememberedMutedByUs) return;
         mutedByUs = true;
+        unmuteTries = 0;
         settle();
     }
 
     /** Door audio or the microphone went on (true) or both are off again (false). */
     synchronized void setActive(boolean active) {
         wanted = active;
+        if (active) unmuteTries = 0;
         settle();
     }
 
@@ -67,9 +75,19 @@ final class WakeWordGuard {
                 synchronized (WakeWordGuard.this) {
                     busy = false;
                     mutedByUs = !unmuted;
-                    if (unmuted) host.remember(false);
-                    // A failed unmute is not retried in a loop; the remembered flag brings it back at the next start.
-                    if (unmuted) settle();
+                    if (unmuted) {
+                        unmuteTries = 0;
+                        host.remember(false);
+                        settle();
+                    } else if (!wanted && unmuteTries++ < MAX_UNMUTE_RETRIES) {
+                        // A failed unmute is retried for a few seconds, so the wake word is not left muted; after that
+                        // the remembered flag brings it back at the next start.
+                        host.later(() -> {
+                            synchronized (WakeWordGuard.this) {
+                                settle();
+                            }
+                        }, UNMUTE_RETRY_MILLIS);
+                    }
                 }
             });
         }

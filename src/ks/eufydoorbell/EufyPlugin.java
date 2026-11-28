@@ -121,6 +121,11 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 }
             }
 
+            @Override public void later(Runnable task, long delayMillis) {
+                ScheduledExecutorService t = ticker;  // null or shut down once stop() ran: the remembered flag covers that
+                if (t != null) Safe.schedule(t, task, delayMillis, TimeUnit.MILLISECONDS);
+            }
+
             @Override public void remember(boolean mutedByUs) {
                 PluginHost h = EufyPlugin.this.host;
                 if (h == null) return;
@@ -160,14 +165,14 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         });
         music.restore(settings.musicRestore);
         ticker = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread thread = new Thread(r, "reolink-ticker");
+            Thread thread = new Thread(Safe.wrap(r), "reolink-ticker");
             thread.setDaemon(true);
             return thread;
         });
-        ticker.scheduleWithFixedDelay(() -> {
+        ticker.scheduleWithFixedDelay(Safe.wrap(() -> {  // an exception would end a fixed-delay task for good
             RingController c = controller;
             if (c != null) c.tick();
-        }, 1, 1, TimeUnit.SECONDS);
+        }), 1, 1, TimeUnit.SECONDS);
         publishText("last_ring", texts.lastRingReading(), texts.noneYet());
         publishControls();
         screenRestore = new ScreenRestore();
@@ -639,7 +644,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         PluginHost h = host;
         if (h == null) return;
         Settings s = settings;
-        Thread thread = new Thread(() -> {
+        Thread thread = Safe.thread(() -> {
             try {
                 h.setupResult(run, "running", "Connecting to the bridge...");
                 String result = checkBridge(s);
@@ -704,7 +709,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
     }
 
     private static void releaseLater(Runnable release) {
-        Thread thread = new Thread(release, "reolink-cleanup");
+        Thread thread = Safe.thread(release, "reolink-cleanup");
         thread.setDaemon(true);
         thread.start();
     }
@@ -752,7 +757,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         long delay = Math.min(5_000, 1_000L << Math.min(reconnects, 3));
         reconnects++;
         log("media: reopening the stream in " + delay / 1000 + " s");
-        t.schedule(() -> reopenStream(generation), delay, TimeUnit.MILLISECONDS);
+        Safe.schedule(t, () -> reopenStream(generation), delay, TimeUnit.MILLISECONDS);  // null once stop() shut the ticker down
     }
 
     private synchronized void reopenStream(int generation) {
@@ -810,7 +815,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         long delay = Math.min(5_000, 1_000L << Math.min(talkRetries, 3));
         talkRetries++;
         log("talk: reopening in " + delay / 1000 + " s");
-        t.schedule(() -> reopenTalk(generation), delay, TimeUnit.MILLISECONDS);
+        Safe.schedule(t, () -> reopenTalk(generation), delay, TimeUnit.MILLISECONDS);  // null once stop() shut the ticker down
     }
 
     private synchronized void reopenTalk(int generation) {
@@ -943,7 +948,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         audioRenderer = null;
         if (callVolume != null) callVolume.restore();
         if (callMode != null) callMode.leave();  // here, not on the cleanup thread, so it cannot undo a next call's
-        Thread cleanup = new Thread(() -> {
+        Thread cleanup = Safe.thread(() -> {
             // The decoder first: it needs no network, and a quick next ring may need it back (some panels have few).
             release(oldVideo, oldSurface);
             try {
@@ -1018,7 +1023,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         }
         ScheduledExecutorService t = ticker;
         if (t == null) return;
-        unduck = t.schedule(() -> {
+        unduck = Safe.schedule(t, () -> {
             synchronized (EufyPlugin.this) {
                 if (!talking && audioRenderer != null) audioRenderer.setDuck(1f);
             }
@@ -1216,7 +1221,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         String base = !s.haUrl.isEmpty() ? s.haUrl : "http://" + s.bridgeHost + ":8123";
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         final String url = ((String) picture).startsWith("http") ? (String) picture : base + picture;
-        Thread thread = new Thread(() -> fetchSnapshot(url, state), "eufy-snapshot");
+        Thread thread = Safe.thread(() -> fetchSnapshot(url, state), "eufy-snapshot");
         thread.setDaemon(true);
         thread.start();
     }

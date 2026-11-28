@@ -39,7 +39,7 @@ public final class EufyStream implements MediaStream {
         running = true;
         hub.start();
         baseNanos = System.nanoTime();
-        Thread thread = new Thread(this::open, "eufy-stream-start");
+        Thread thread = ks.eufydoorbell.Safe.thread(this::open, "eufy-stream-start");
         thread.setDaemon(true);
         starter = thread;
         thread.start();

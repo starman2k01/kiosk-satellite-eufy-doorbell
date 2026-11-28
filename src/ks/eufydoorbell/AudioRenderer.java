@@ -39,7 +39,7 @@ final class AudioRenderer implements MediaStream.AudioSink {
 
     AudioRenderer(Listener listener) {
         this.listener = listener;
-        thread = new Thread(this::run, "reolink-audio");
+        thread = Safe.thread(this::run, "reolink-audio");
         thread.setDaemon(true);
         thread.start();
     }

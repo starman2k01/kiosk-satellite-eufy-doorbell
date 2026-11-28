@@ -62,7 +62,7 @@ final class VideoRenderer implements MediaStream.VideoSink {
     VideoRenderer(Surface surface, Listener listener) {
         this.surface = surface;
         this.listener = listener;
-        thread = new Thread(this::run, "reolink-video");
+        thread = Safe.thread(this::run, "reolink-video");
         thread.setDaemon(true);
         thread.start();
     }

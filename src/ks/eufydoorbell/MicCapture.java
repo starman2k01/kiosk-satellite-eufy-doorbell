@@ -52,7 +52,7 @@ final class MicCapture {
         this.choice = choice;
         this.rates = rates(rateChoice);
         this.listener = listener;
-        thread = new Thread(this::run, "reolink-mic");
+        thread = Safe.thread(this::run, "reolink-mic");
         thread.setDaemon(true);
         thread.start();
     }

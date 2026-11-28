@@ -24,7 +24,7 @@ final class Chime {
 
     /** percent is the Chime volume setting, stream one of STREAMS; log hears why a chime may stay silent. */
     static void play(int percent, String stream, Consumer<String> log) {
-        Thread thread = new Thread(() -> playNow(percent, stream, log), "reolink-chime");
+        Thread thread = Safe.thread(() -> playNow(percent, stream, log), "reolink-chime");
         thread.setDaemon(true);
         thread.start();
     }

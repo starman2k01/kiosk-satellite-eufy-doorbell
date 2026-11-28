@@ -54,7 +54,7 @@ public final class EufyBridge {
     public synchronized void start() {
         if (running) return;
         running = true;
-        thread = new Thread(this::run, "eufy-bridge");
+        thread = ks.eufydoorbell.Safe.thread(this::run, "eufy-bridge");
         thread.setDaemon(true);
         thread.start();
     }
@@ -115,13 +115,19 @@ public final class EufyBridge {
                 String text;
                 while (running && (text = c.readText()) != null) handle(text);
                 throw new IOException("the bridge closed the connection");
-            } catch (IOException | JSONException e) {
+            } catch (Throwable e) {
+                // Not only IOException: a failure in handle() or a listener callback (an OutOfMemoryError included)
+                // drops this session and reconnects; it must never end the thread, or the host process with it.
                 connected = false;
                 client = null;
                 c.close();
                 if (!running) return;
                 String why = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                listener.onConnection(false, why);
+                try {
+                    listener.onConnection(false, why);
+                } catch (Throwable ignored) {
+                    // The listener failed too; reconnect anyway.
+                }
             }
             try {
                 Thread.sleep(backoff);

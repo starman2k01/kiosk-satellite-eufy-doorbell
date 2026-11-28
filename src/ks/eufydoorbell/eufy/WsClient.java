@@ -17,7 +17,7 @@ import java.util.Base64;
  * both ways, pings answered, fragments joined. Android gives plugins no websocket library, so this is all there is.
  */
 public final class WsClient {
-    private static final int MAX_MESSAGE = 64 * 1024 * 1024;  // a 2K keyframe sent as a JSON number list is a few MB
+    private static final int MAX_MESSAGE = 8 * 1024 * 1024;  // a keyframe sent as a JSON number list is a few MB; more is a bad message
     private final Socket socket = new Socket();
     private DataInputStream in;
     private OutputStream out;
@@ -67,7 +67,13 @@ public final class WsClient {
                 in.readFully(mask);
             }
             if (length < 0 || length > MAX_MESSAGE) throw new IOException("websocket frame too large: " + length);
-            byte[] payload = new byte[(int) length];
+            if (message != null && message.size() + length > MAX_MESSAGE) throw new IOException("websocket message too large");
+            byte[] payload;
+            try {
+                payload = new byte[(int) length];
+            } catch (OutOfMemoryError tooBig) {
+                throw new IOException("websocket frame does not fit in memory: " + length);
+            }
             in.readFully(payload);
             if (masked) for (int i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
             switch (opcode) {
@@ -97,7 +103,11 @@ public final class WsClient {
                     message = null;  // binary frames carry nothing this plugin uses
                     continue;
                 }
-                return new String(message.toByteArray(), StandardCharsets.UTF_8);
+                try {
+                    return new String(message.toByteArray(), StandardCharsets.UTF_8);
+                } catch (OutOfMemoryError tooBig) {
+                    throw new IOException("websocket message does not fit in memory");
+                }
             }
         }
     }
