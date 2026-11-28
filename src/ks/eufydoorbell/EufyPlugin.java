@@ -89,10 +89,10 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
     private final Map<String, Map<?, ?>> snapshots = new ConcurrentHashMap<>();
     private volatile boolean viewerOpen;
     // The doorbell's own snapshot (an HA image entity), fetched whenever it changes and shown beside the live picture.
-    private volatile android.graphics.Bitmap snapshot;
-    private volatile String snapshotCaption = "";
-    private volatile long snapshotAt;
-    private String snapshotFollowed = "";  // guarded by this
+    // One remembered picture per doorbell. The call screen opens at once with the camera; a recent picture is added when it arrives.
+    private final SnapshotBoard<android.graphics.Bitmap> snaps = new SnapshotBoard<>();
+    private java.util.Set<String> snapshotFollowed = new java.util.HashSet<>();  // guarded by this
+    private volatile Settings.Door activeDoor;  // the doorbell of the current or last call; null before any press
     private String snapshotKey = "";  // guarded by this
 
     @Override public void start(PluginHost host, Map<String, Object> values) {
@@ -240,10 +240,20 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         }
         switch (command) {
             case "show": c.open(); break;
-            case "testRing": c.onVisitor(false); c.onVisitor(true); break;
+            case "testRing": ringTest(0, c); break;
+            case "testRing2": ringTest(1, c); break;
             case "dismiss": c.hangUp(); break;
             default: throw new IllegalArgumentException("Unknown command " + command);
         }
+    }
+
+    /** Rings this panel as if doorbell number index + 1 was pressed. */
+    private void ringTest(int index, RingController c) {
+        List<Settings.Door> doors = settings.doors;
+        if (index >= doors.size()) throw new IllegalArgumentException("Doorbell " + (index + 1) + " is not set up.");
+        activeDoor = doors.get(index);
+        c.onVisitor(false);
+        c.onVisitor(true);
     }
 
     @Override public void onEvent(String event, Map<String, Object> payload) {
@@ -251,10 +261,10 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
             check(String.valueOf(payload.get("run")));
             return;
         }
-        if ("settings.button".equals(event) && "testRing".equals(payload.get("id"))) {
+        if ("settings.button".equals(event) && ("testRing".equals(payload.get("id")) || "testRing2".equals(payload.get("id")))) {
             PluginHost h = host;
             try {
-                execute("testRing", Collections.<String, Object>emptyMap());
+                execute(String.valueOf(payload.get("id")), Collections.<String, Object>emptyMap());
                 if (h != null) h.setupResult(String.valueOf(payload.get("run")), "success", "✓ Rang the panel as if the doorbell was pressed.");
             } catch (RuntimeException e) {
                 if (h != null) h.setupResult(String.valueOf(payload.get("run")), "error", "✗ " + e.getMessage());
@@ -263,7 +273,8 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         }
         if (event.startsWith(ENTITY_EVENT)) {
             String entityId = event.substring(ENTITY_EVENT.length());
-            if (!entityId.isEmpty() && entityId.equals(settings.snapshotEntity)) snapshotChanged(payload);
+            Settings.Door pictureOf = entityId.isEmpty() ? null : settings.doorForEntity(entityId);
+            if (pictureOf != null) snapshotChanged(pictureOf, payload);
             synchronized (followed) {
                 if (!followed.contains(entityId)) return;  // late, for a card no longer shown: it would show next call
                 snapshots.put(entityId, payload);
@@ -310,6 +321,17 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         stopMedia();
     }
 
+    /** The doorbell of this call: the one that rang (or was tested), else the first. */
+    private Settings.Door door() {
+        Settings now = settings;
+        Settings.Door active = activeDoor;
+        if (active != null) {
+            Settings.Door same = now.doorFor(active.ringSerial);
+            if (same != null) return same;
+        }
+        return now.doors.isEmpty() ? new Settings.Door("", "", "", "") : now.doors.get(0);
+    }
+
     private synchronized void connect() {
         EufyBridge previous = bridge;
         bridge = null;
@@ -333,12 +355,19 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 if (!connecting) logged = detail;
                 String shown = connected ? t.connected() : connecting ? t.connectingState() : detail;
                 publishText("connection", t.connectionReading(), shown);
-                status(connected ? t.connectedTo(s.name(t)) : t.doorbellProblem(shown), !connected && !connecting);
+                status(connected ? t.connectedTo(s.names(t)) : t.doorbellProblem(shown), !connected && !connecting);
             }
 
             @Override public void onRing(String serial, boolean ringing) {
                 RingController c = controller;
-                if (c == null || bridge != self[0] || !serial.equals(settings.ringSerial)) return;
+                Settings.Door door = settings.doorFor(serial);
+                if (c == null || bridge != self[0] || door == null) return;
+                Settings.Door current = activeDoor;
+                if (viewerOpen && current != null && !current.ringSerial.equals(door.ringSerial)) {
+                    if (ringing) log("ring: " + door.name(texts) + " pressed during a call at " + current.name(texts) + ", ignored");
+                    return;
+                }
+                if (ringing) activeDoor = door;
                 if (ringing) publishText("last_ring", texts.lastRingReading(), new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date()));
                 visitor(c, ringing);
             }
@@ -354,9 +383,10 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
             }
 
             @Override public void onPicture(String serial, byte[] image) {
-                if (bridge != self[0] || !serial.equals(settings.ringSerial)) return;
-                log("snapshot: the doorbell sent a picture, " + image.length + " bytes");
-                showSnapshot(image, System.currentTimeMillis(), new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date()));
+                Settings.Door door = settings.doorFor(serial);
+                if (bridge != self[0] || door == null) return;
+                log("snapshot: " + door.name(texts) + " sent a picture, " + image.length + " bytes");
+                showSnapshot(door.ringSerial, image, System.currentTimeMillis(), new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date()));
             }
         });
         self[0] = session;
@@ -404,7 +434,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
 
     /** A command on a device without a screen: Test ring chimes; Open and Close have no call screen to act on. */
     static boolean headlessChimes(String command) {
-        if (command.equals("testRing")) return true;
+        if (command.equals("testRing") || command.equals("testRing2")) return true;
         if (command.equals("show") || command.equals("dismiss")) return false;
         throw new IllegalArgumentException("Unknown command " + command);
     }
@@ -446,7 +476,8 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
             command(h, "screenOn");
         }
         final Texts t = texts;
-        final String name = settings.name(t);
+        final Settings.Door door = door();
+        final String name = door.name(t);
         log("viewer: open (" + (rang ? "ring" : "by hand") + ")");
         stopMedia();  // a fresh call: nothing from an earlier one may linger
         callPushToTalk = settings.pushToTalk;
@@ -483,8 +514,8 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 created.setPushToTalk(callPushToTalk);
                 if (c != null) created.update(c.state(), c.speakerOn(), c.micOn());
                 created.setCountdown(countdownStart, countdownMillis);
-                android.graphics.Bitmap known = snapshot;
-                if (known != null && System.currentTimeMillis() - snapshotAt < settings.snapshotMaxAgeMillis) created.setSnapshot(known, snapshotCaption);
+                SnapshotBoard.Entry<android.graphics.Bitmap> known = snaps.recent(door.ringSerial, System.currentTimeMillis(), settings.snapshotMaxAgeMillis);
+                if (known != null) created.setSnapshot(known.picture, known.caption);
                 return created;
             }
 
@@ -647,8 +678,21 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         Thread thread = Safe.thread(() -> {
             try {
                 h.setupResult(run, "running", "Connecting to the bridge...");
-                String result = checkBridge(s);
-                h.setupResult(run, result.startsWith("OK") ? "success" : "error", (result.startsWith("OK") ? "✓ " : "✗ ") + result);
+                StringBuilder all = new StringBuilder();
+                boolean ok = true;
+                java.util.Set<String> seen = new java.util.HashSet<>();
+                for (Settings.Door d : s.doors) {
+                    if (!seen.add(d.cameraSerial)) continue;
+                    String result = checkBridge(s, d.cameraSerial);
+                    ok &= result.startsWith("OK");
+                    if (all.length() > 0) all.append("  ");
+                    all.append(s.doors.size() > 1 ? d.name(texts) + ": " : "").append(result);
+                }
+                if (all.length() == 0) {
+                    all.append(checkBridge(s, ""));
+                    ok = false;
+                }
+                h.setupResult(run, ok ? "success" : "error", (ok ? "✓ " : "✗ ") + all);
             } catch (RuntimeException | LinkageError gone) {
                 // The run or the session ended meanwhile.
             }
@@ -658,8 +702,8 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
     }
 
     /** Connects to the bridge, starts the camera's livestream and waits for a picture: a sentence that starts with OK, or says what failed. */
-    private String checkBridge(Settings s) {
-        if (!s.configured()) return "Enter the bridge address, the doorbell's serial number and the camera's serial number first.";
+    private String checkBridge(Settings s, String cameraSerial) {
+        if (!s.configured()) return "Enter the bridge address and the doorbell's serial number first.";
         final java.util.concurrent.CountDownLatch connectedLatch = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch pictureLatch = new java.util.concurrent.CountDownLatch(1);
         final int[] video = new int[2];  // chunks, keyframes
@@ -674,7 +718,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
             @Override public void onRing(String serial, boolean ringing) {}
             @Override public void onDeviceEvent(String serial, String event) {}
             @Override public void onMedia(String serial, boolean isVideo, byte[] data, int fps, int width, int height) {
-                if (!serial.equals(s.cameraSerial)) return;
+                if (!serial.equals(cameraSerial)) return;
                 if (isVideo) {
                     video[0]++;
                     if (EufyStream.keyframe(data)) {
@@ -693,17 +737,17 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 return "Cannot reach the bridge at " + s.bridgeHost + ":" + s.bridgePort + (problem[0] == null ? "" : " (" + problem[0] + ")")
                     + ". It is the eufy-security-ws add-on's port, 3002 by default.";
             }
-            if (probe.send("device.start_livestream", s.cameraSerial) == null) return "The bridge dropped the connection.";
+            if (probe.send("device.start_livestream", cameraSerial) == null) return "The bridge dropped the connection.";
             boolean got = pictureLatch.await(15, java.util.concurrent.TimeUnit.SECONDS);
             if (!got) {
-                return "Connected to the bridge, but the camera " + s.cameraSerial + " sent no picture in 15 s. Check the serial number, and that the "
+                return "Connected to the bridge, but the camera " + cameraSerial + " sent no picture in 15 s. Check the serial number, and that the "
                     + "camera is shared with the Eufy account the bridge uses (see the add-on's log).";
             }
             return "OK: the bridge is reachable and the camera's picture arrives" + (audio[0] ? " with sound" : " (no sound heard yet)") + ".";
         } catch (InterruptedException stopped) {
             return "The check was interrupted.";
         } finally {
-            probe.send("device.stop_livestream", s.cameraSerial);
+            probe.send("device.stop_livestream", cameraSerial);
             probe.stop();
         }
     }
@@ -721,7 +765,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         Settings s = settings;
         if (stream != null || !s.configured() || stopped || bridge == null) return;
         ringAt = System.nanoTime() / 1_000_000;
-        log("media: start livestream of " + s.cameraSerial + " through the bridge");
+        log("media: start livestream of " + door().cameraSerial + " through the bridge");
         publishText("first_frame", texts.firstPictureReading(), texts.waiting());
         reconnects = 0;
         decoderRestarts = 0;
@@ -731,7 +775,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
 
     /** The camera's livestream through the bridge. */
     private MediaStream openStream(Settings s, int generation) {
-        return new EufyStream(bridge, s.cameraSerial, state -> {
+        return new EufyStream(bridge, door().cameraSerial, state -> {
             if (!state.equals("connecting") && !state.equals("streaming")) log("video: " + state);
             if (state.equals("streaming")) streamDelivers(generation);
             if (state.startsWith("stream failed") || state.startsWith("stream ended")) {
@@ -1192,27 +1236,28 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
     /** Follows the snapshot entity (and stops following the old one when the setting changes). */
     private synchronized void followSnapshot() {
         PluginHost h = host;
-        String wanted = settings.snapshotEntity;
+        java.util.Set<String> wanted = new java.util.HashSet<>();
+        for (Settings.Door d : settings.doors) if (!d.snapshotEntity.isEmpty()) wanted.add(d.snapshotEntity);
         if (h == null || wanted.equals(snapshotFollowed)) return;
         try {
-            if (!snapshotFollowed.isEmpty()) h.unsubscribe("ha.entity." + snapshotFollowed);
+            for (String old : snapshotFollowed) if (!wanted.contains(old)) h.unsubscribe("ha.entity." + old);
+            for (String added : wanted) if (!snapshotFollowed.contains(added)) h.subscribe("ha.entity." + added);
             snapshotFollowed = wanted;
             snapshotKey = "";
-            snapshot = null;
-            if (!wanted.isEmpty()) h.subscribe("ha.entity." + wanted);
+            snaps.clear();
         } catch (RuntimeException refused) {
             log("snapshot: cannot follow " + wanted + ": " + refused.getMessage());
         }
     }
 
     /** The image entity changed: fetch the new picture, off the plugin worker. */
-    private void snapshotChanged(Map<String, Object> payload) {
+    private void snapshotChanged(Settings.Door door, Map<String, Object> payload) {
         Object attributes = payload.get("attributes");
         Object picture = attributes instanceof Map ? ((Map<?, ?>) attributes).get("entity_picture") : null;
         String state = String.valueOf(payload.get("state"));
         log("snapshot: " + state + ", picture " + (picture == null ? "none" : "yes"));
         if (!(picture instanceof String) || ((String) picture).isEmpty() || state.equals("unavailable") || state.equals("null")) return;
-        String key = state + "|" + picture;
+        String key = door.snapshotEntity + "|" + state + "|" + picture;
         synchronized (this) {
             if (key.equals(snapshotKey)) return;
             snapshotKey = key;
@@ -1221,12 +1266,12 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
         String base = !s.haUrl.isEmpty() ? s.haUrl : "http://" + s.bridgeHost + ":8123";
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         final String url = ((String) picture).startsWith("http") ? (String) picture : base + picture;
-        Thread thread = Safe.thread(() -> fetchSnapshot(url, state), "eufy-snapshot");
+        Thread thread = Safe.thread(() -> fetchSnapshot(url, state, door.ringSerial), "eufy-snapshot");
         thread.setDaemon(true);
         thread.start();
     }
 
-    private void fetchSnapshot(String url, String state) {
+    private void fetchSnapshot(String url, String state, String doorSerial) {
         java.net.HttpURLConnection connection = null;
         try {
             connection = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
@@ -1259,7 +1304,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
             } catch (RuntimeException notATimestamp) {
                 // The state is not an ISO time: the time of fetching will do.
             }
-            showSnapshot(data, takenMillis, time);
+            showSnapshot(doorSerial, data, takenMillis, time);
         } catch (java.io.IOException | RuntimeException failed) {
             log("snapshot: " + failed);
             synchronized (this) {
@@ -1275,7 +1320,7 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
      * remembered for the next call screen, and shown at once on one that is open. takenMillis is the picture's own
      * time: an old one must not pass for the person at the door now.
      */
-    private void showSnapshot(byte[] data, long takenMillis, String time) {
+    private void showSnapshot(String doorSerial, byte[] data, long takenMillis, String time) {
         try {
             android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
@@ -1288,13 +1333,18 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 return;
             }
             final String caption = "Doorbell snapshot · " + time;
-            snapshot = decoded;
-            snapshotCaption = caption;
-            snapshotAt = takenMillis;
+            snaps.put(doorSerial, decoded, caption, takenMillis);
             log("snapshot: " + decoded.getWidth() + "x" + decoded.getHeight() + " from " + data.length + " bytes, taken " + time);
             DoorbellView v = view;
-            final boolean fresh = System.currentTimeMillis() - takenMillis < settings.snapshotMaxAgeMillis;
-            if (v != null && fresh) v.post(() -> v.setSnapshot(decoded, caption));
+            final boolean fresh = SnapshotBoard.isRecent(takenMillis, System.currentTimeMillis(), settings.snapshotMaxAgeMillis);
+            final boolean forThisCall = viewerOpen && door().ringSerial.equals(doorSerial);
+            if (v != null && fresh && forThisCall) {
+                long late = System.nanoTime() / 1_000_000 - ringAt;
+                log("snapshot: added to the open call screen" + (ringAt > 0 && late >= 0 ? ", " + late / 1000 + " s after the ring" : ""));
+                v.post(() -> v.setSnapshot(decoded, caption));
+            } else if (!fresh) {
+                log("snapshot: too old to show (taken " + time + ", limit " + settings.snapshotMaxAgeMillis / 60_000 + " min)");
+            }
         } catch (RuntimeException failed) {
             log("snapshot: " + failed);
         }
@@ -1308,9 +1358,9 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
     /** The validated settings as plain fields. */
     static final class Settings {
         final long snapshotMaxAgeMillis;
-        final String bridgeHost, ringSerial, cameraSerial, snapshotEntity, haUrl, language, microphone, micRate, musicPause, restoreScreen, chimeStream;
+        final String bridgeHost, haUrl, language, microphone, micRate, musicPause, restoreScreen, chimeStream;
         final int bridgePort;
-        private final String name;
+        final List<Door> doors;  // one or two doorbells, each with an optional support camera
         final boolean ring, chime, wakeScreen, wakeWordRestore, musicRestore, callMode, pushToTalk;
         final long autoCloseMillis, maxCallMillis;
         final int callVolume, chimeVolume;
@@ -1329,9 +1379,13 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 parsed = 3002;
             }
             bridgePort = Math.max(1, Math.min(65535, parsed));
-            ringSerial = string(values, "ringDevice");
-            cameraSerial = string(values, "cameraDevice");
-            snapshotEntity = string(values, "snapshotEntity");
+            List<Door> found = new java.util.ArrayList<>();
+            for (String suffix : new String[] {"", "2"}) {
+                String ringSerial = string(values, "ringDevice" + suffix);
+                if (ringSerial.isEmpty()) continue;
+                found.add(new Door(ringSerial, string(values, "cameraDevice" + suffix), string(values, "snapshotEntity" + suffix), string(values, "name" + suffix)));
+            }
+            doors = java.util.Collections.unmodifiableList(found);
             haUrl = string(values, "haUrl");
             long minutes = 15;
             try {
@@ -1341,7 +1395,6 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 minutes = 15;
             }
             snapshotMaxAgeMillis = Math.max(1, Math.min(10080, minutes)) * 60_000L;
-            name = string(values, "name");
             language = string(values, "language");
             String mic = string(values, "microphone");
             microphone = mic.isEmpty() ? "Automatic" : mic;
@@ -1373,18 +1426,49 @@ public final class EufyPlugin implements KioskPlugin, RingController.Actions {
                 : DoorbellView.COLUMN_BOTTOM;
         }
 
-        /** The doorbell's name for the viewer, or the translated default. */
-        String name(Texts texts) {
-            return name.isEmpty() ? texts.defaultName() : name;
+        /** One doorbell: the device whose press rings, the camera whose live picture is shown, and its extras. */
+        static final class Door {
+            final String ringSerial, cameraSerial, snapshotEntity;
+            private final String name;
+
+            /** supportCamera may be empty: the doorbell then shows its own live picture. */
+            Door(String ringSerial, String supportCamera, String snapshotEntity, String name) {
+                this.ringSerial = ringSerial;
+                this.cameraSerial = supportCamera.isEmpty() ? ringSerial : supportCamera;
+                this.snapshotEntity = snapshotEntity;
+                this.name = name;
+            }
+
+            /** The doorbell's name for the viewer, or the translated default. */
+            String name(Texts texts) {
+                return name.isEmpty() ? texts.defaultName() : name;
+            }
+        }
+
+        Door doorFor(String serial) {
+            for (Door d : doors) if (d.ringSerial.equals(serial)) return d;
+            return null;
+        }
+
+        Door doorForEntity(String entityId) {
+            for (Door d : doors) if (!d.snapshotEntity.isEmpty() && d.snapshotEntity.equals(entityId)) return d;
+            return null;
+        }
+
+        /** The doorbells' names, for the connection status. */
+        String names(Texts texts) {
+            StringBuilder all = new StringBuilder();
+            for (Door d : doors) all.append(all.length() == 0 ? "" : " / ").append(d.name(texts));
+            return all.toString();
         }
 
         boolean configured() {
-            return !bridgeHost.isEmpty() && !ringSerial.isEmpty() && !cameraSerial.isEmpty();
+            return !bridgeHost.isEmpty() && !doors.isEmpty();
         }
 
-        /** Whether the bridge session can stay: only its address and the doorbell it listens to matter. */
+        /** Whether the bridge session can stay: only its address matters, the doorbells are looked up when a press arrives. */
         boolean sameConnection(Settings other) {
-            return bridgeHost.equals(other.bridgeHost) && bridgePort == other.bridgePort && ringSerial.equals(other.ringSerial);
+            return bridgeHost.equals(other.bridgeHost) && bridgePort == other.bridgePort;
         }
 
         private static long autoClose(String choice) {

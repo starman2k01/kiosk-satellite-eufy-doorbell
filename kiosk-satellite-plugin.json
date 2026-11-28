@@ -3,11 +3,11 @@
   "apiVersion": 1,
   "id": "eufy-doorbell",
   "name": "Eufy Doorbell Intercom",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "minAndroidSdk": 26,
   "minAppVersion": "2026.10.42",
   "entryClass": "ks.eufydoorbell.EufyPlugin",
-  "description": "Rings the panel when someone presses a Eufy doorbell, and opens a full-screen viewer with a Eufy camera's live picture, through the eufy-security-ws bridge (the Home Assistant add-on). Live video and listening; talking to the door is not available yet.",
+  "description": "Rings the panel when someone presses a Eufy doorbell (up to two), and opens a full-screen viewer with the doorbell's live picture or a support camera's, through the eufy-security-ws bridge (the Home Assistant add-on). Live video and listening; talking to the door is not available yet.",
   "author": "starman2k01",
   "license": "Apache-2.0",
   "icon": "icon.png",
@@ -16,12 +16,16 @@
   "settings": [
     {"key": "bridgeHost", "type": "string", "title": "Bridge address", "default": "", "group": "Bridge", "description": "IP address or hostname of Home Assistant, where the eufy-security-ws add-on runs, for example 192.168.1.50 or homeassistant.local."},
     {"key": "bridgePort", "type": "string", "title": "Bridge port", "default": "3002", "group": "Bridge", "description": "The add-on's Port setting. 3002 unless you changed it."},
-    {"key": "ringDevice", "type": "string", "title": "Doorbell serial number", "default": "", "group": "Bridge", "description": "Serial number of the Eufy doorbell whose button rings this panel, as the Eufy app shows it (for example T8200N0...). Only this device rings."},
-    {"key": "cameraDevice", "type": "string", "title": "Camera serial number", "default": "", "group": "Bridge", "description": "Serial number of the Eufy camera whose live picture the call screen shows. It can be the doorbell itself or another camera shared with the account the bridge uses."},
+    {"key": "ringDevice", "type": "string", "title": "Doorbell 1 serial number", "default": "", "group": "Bridge", "description": "Serial number of the Eufy doorbell whose button rings this panel, as the Eufy app shows it (for example T8200N0...). Only this device rings."},
+    {"key": "cameraDevice", "type": "string", "title": "Support camera serial number (optional)", "default": "", "group": "Bridge", "description": "Optional. Serial number of another Eufy camera, shared with the account the bridge uses, whose live picture the call screen shows when this doorbell rings. Empty shows the doorbell's own live picture."},
     {"key": "snapshotEntity", "type": "string", "title": "Extra snapshot source (HA image entity)", "default": "", "group": "Bridge", "description": "Optional. The doorbell's own event pictures arrive from the bridge by themselves; this adds a Home Assistant image entity as a second source, for example image.front_door_event_image."},
     {"key": "haUrl", "type": "string", "title": "Home Assistant URL", "default": "", "group": "Bridge", "description": "Where the plugin fetches the snapshot from, for example http://homeassistant.local:8123. Empty uses the bridge address on port 8123."},
     {"key": "snapshotMaxAge", "type": "string", "title": "Show the snapshot for (minutes)", "default": "15", "group": "Bridge", "description": "A snapshot older than this is not shown, so an old picture does not pass for the person at the door now. 15 by default."},
-    {"key": "name", "type": "string", "title": "Name", "default": "", "group": "Doorbell", "description": "Shown at the top of the viewer. Empty shows Front door, in the plugin's language."},
+    {"key": "name", "type": "string", "title": "Doorbell 1 name", "default": "", "group": "Doorbell", "description": "Shown at the top of the viewer. Empty shows Front door, in the plugin's language."},
+    {"key": "ringDevice2", "type": "string", "title": "Doorbell 2 serial number", "default": "", "group": "Second doorbell", "description": "Optional. Serial number of a second Eufy doorbell that also rings this panel. Leave empty to use one doorbell."},
+    {"key": "cameraDevice2", "type": "string", "title": "Doorbell 2 support camera serial number (optional)", "default": "", "group": "Second doorbell", "description": "Optional, used when doorbell 2 is set. A camera whose live picture the call screen shows when doorbell 2 rings. Empty shows doorbell 2's own live picture."},
+    {"key": "snapshotEntity2", "type": "string", "title": "Doorbell 2 extra snapshot source (HA image entity)", "default": "", "group": "Second doorbell", "description": "Optional. A Home Assistant image entity as a second picture source for doorbell 2, for example image.back_door_event_image."},
+    {"key": "name2", "type": "string", "title": "Doorbell 2 name", "default": "", "group": "Second doorbell", "description": "Shown at the top of the viewer when doorbell 2 rings. Empty shows Front door, in the plugin's language."},
     {"key": "ring", "type": "boolean", "title": "Ring on this device", "default": true, "group": "Ringing", "description": "Off: a press does not play the chime, wake the screen or open the call screen here. Last ring and the Doorbell pressed trigger still follow presses, and opening the call screen by hand still works. Also a switch in Home Assistant, as are Play a chime, Wake the screen and Chime volume."},
     {"key": "chime", "type": "boolean", "title": "Play a chime", "default": true, "group": "Ringing", "description": "A ding-dong when the button is pressed."},
     {"key": "chimeVolume", "type": "number", "title": "Chime volume", "default": 40, "min": 5, "max": 100, "step": 5, "group": "Ringing", "description": "How loud the chime itself is. 40 is a soft chime, 100 as loud as it goes."},
@@ -68,12 +72,14 @@
     {"key": "landscapeColumn", "type": "select", "title": "Landscape column", "group": "Call screen", "default": "At the bottom", "options": ["At the bottom", "Centred", "At the top"], "description": "On a landscape screen, where the buttons and cards sit in the columns beside the picture."}
   ],
   "buttons": [
-    {"id": "testRing", "title": "Ring this panel now", "label": "Test ring", "group": "Bridge", "description": "Rings this panel as if the doorbell was pressed: wakes the screen, chimes and opens the call screen with the camera.", "visibleWhen": {"key": "bridgeHost", "notEmpty": true}},
-    {"id": "check", "title": "Check the bridge and camera", "label": "Check", "group": "Bridge", "description": "Connects to the bridge and asks the camera for a picture.", "visibleWhen": {"key": "bridgeHost", "notEmpty": true}}
+    {"id": "testRing", "title": "Ring this panel now (doorbell 1)", "label": "Test ring", "group": "Bridge", "description": "Rings this panel as if doorbell 1 was pressed: wakes the screen, chimes and opens the call screen with the camera.", "visibleWhen": {"key": "bridgeHost", "notEmpty": true}},
+    {"id": "testRing2", "title": "Ring this panel now (doorbell 2)", "label": "Test ring 2", "group": "Second doorbell", "description": "Rings this panel as if doorbell 2 was pressed."},
+    {"id": "check", "title": "Check the bridge and camera", "label": "Check", "group": "Bridge", "description": "Connects to the bridge and asks each doorbell's camera for a picture.", "visibleWhen": {"key": "bridgeHost", "notEmpty": true}}
   ],
   "commands": [
     {"id": "show", "title": "Open"},
     {"id": "testRing", "title": "Test ring"},
+    {"id": "testRing2", "title": "Test ring (doorbell 2)"},
     {"id": "dismiss", "title": "Close"}
   ],
   "triggers": [
